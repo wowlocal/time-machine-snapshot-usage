@@ -30,6 +30,15 @@ MIN_VALID_SNAPSHOT_BYTES = 4096  # Ignore unrealistically tiny parsed sizes.
 SNAPSHOT_TM_PREFIX = "com.apple.TimeMachine."
 SNAPSHOT_OS_UPDATE_PREFIX = "com.apple.os.update"
 TM_TIMESTAMP_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})-(\d{6})")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+ANSI_RESET = "\033[0m"
+ANSI_BOLD = "\033[1m"
+ANSI_CYAN = "\033[36m"
+ANSI_GREEN = "\033[32m"
+ANSI_YELLOW = "\033[33m"
+ANSI_MAGENTA = "\033[35m"
+ANSI_RED = "\033[31m"
+SECONDS_IN_DAY = 24 * 3600
 
 
 @dataclass
@@ -56,6 +65,67 @@ class SnapshotUsage:
         if self.capacity_bytes is not None and self.available_bytes is not None:
             return self.capacity_bytes + self.available_bytes
         return None
+
+
+def _supports_color(disable: bool = False) -> bool:
+    if disable or os.environ.get("NO_COLOR"):
+        return False
+    stream = getattr(sys, "stdout", None)
+    return bool(stream and stream.isatty())
+
+
+def _colorize(text: str, enabled: bool, *codes: str) -> str:
+    if not enabled or not codes:
+        return text
+    prefix = "".join(codes)
+    return f"{prefix}{text}{ANSI_RESET}"
+
+
+def _visible_len(text: str) -> int:
+    return len(ANSI_ESCAPE_RE.sub("", text))
+
+
+def _pad_cell(text: str, width: int) -> str:
+    padding = max(0, width - _visible_len(text))
+    return text + (" " * padding)
+
+
+def _format_row(cells: Iterable[str], widths: List[int]) -> str:
+    return "  ".join(_pad_cell(cell, widths[idx]) for idx, cell in enumerate(cells))
+
+
+def _analyze_snapshot_details(details: Optional[List[SnapshotDetail]]) -> dict[str, object]:
+    detail_list = details or []
+    tm_details = [d for d in detail_list if d.kind == "time_machine"]
+    os_update_details = [d for d in detail_list if d.kind == "os_update"]
+    other_details = [d for d in detail_list if d.kind == "other"]
+    now = datetime.now()
+
+    def _summarize(items: List[SnapshotDetail]) -> dict[str, object]:
+        timestamps = [d.timestamp for d in items if d.timestamp]
+        return {
+            "count": len(items),
+            "oldest": min(timestamps) if timestamps else None,
+            "newest": max(timestamps) if timestamps else None,
+            "dataless": sum(1 for d in items if d.dataless),
+        }
+
+    stale_tm = sum(
+        1
+        for d in tm_details
+        if d.timestamp and (now - d.timestamp).total_seconds() > SECONDS_IN_DAY
+    )
+
+    return {
+        "groups": {
+            "Time Machine": _summarize(tm_details),
+            "macOS update": _summarize(os_update_details),
+            "Other": _summarize(other_details),
+        },
+        "has_details": bool(detail_list),
+        "stale_tm": stale_tm,
+        "dataless_total": sum(1 for d in detail_list if d.dataless),
+    }
 
 
 def human_size(num_bytes: int) -> str:
@@ -611,91 +681,193 @@ def resolve_volumes(requested: Optional[Iterable[str]]) -> Iterable[str]:
     return [v for v in DEFAULT_VOLUMES if os.path.exists(v)]
 
 
-def print_table(usages: Iterable[SnapshotUsage]) -> None:
+def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> None:
+    headers = [
+        "Volume",
+        "Local snapshots",
+        "Capacity used",
+        "Available",
+        "Utilization",
+        "Flags",
+    ]
+    rows: List[Tuple[str, str, str, str, str, str]] = []
+    per_volume: List[Tuple[SnapshotUsage, dict[str, object]]] = []
+    errors: List[SnapshotUsage] = []
+    total_snapshot_bytes = 0
+    snapshot_bytes_samples = 0
+    total_snapshot_count = 0
+    snapshot_count_samples = 0
+
     for usage in usages:
-        print(f"Volume: {usage.volume}")
-        if usage.error:
-            print(f"  Error: {usage.error}")
-            print()
+        if usage.error and usage.snapshot_bytes is None and usage.snapshot_count is None:
+            errors.append(usage)
             continue
 
+        analysis = _analyze_snapshot_details(usage.snapshot_details)
+        per_volume.append((usage, analysis))
+
+        snapshot_text = "Unavailable"
         if usage.snapshot_bytes is not None:
-            size_str = human_size(usage.snapshot_bytes)
-            if usage.is_estimate:
-                size_str += " (estimated)"
-            print(f"  Local snapshots: {size_str}", end="")
+            snapshot_text = human_size(usage.snapshot_bytes)
             if usage.snapshot_count is not None:
-                print(f" ({usage.snapshot_count} snapshot(s))")
-            else:
-                print()
+                snapshot_text += f" ({usage.snapshot_count})"
+            total_snapshot_bytes += usage.snapshot_bytes
+            snapshot_bytes_samples += 1
         elif usage.snapshot_count is not None:
-            print(
-                f"  Local snapshots: {usage.snapshot_count} snapshot(s); size unavailable"
-            )
+            snapshot_text = f"{usage.snapshot_count} snapshot(s)"
+        if usage.snapshot_count is not None:
+            total_snapshot_count += usage.snapshot_count
+            snapshot_count_samples += 1
+
+        used_text = (
+            human_size(usage.capacity_bytes) if usage.capacity_bytes is not None else "—"
+        )
+        available_text = (
+            human_size(usage.available_bytes)
+            if usage.available_bytes is not None
+            else "—"
+        )
+
+        total_bytes = usage.total_bytes
+        if total_bytes and usage.capacity_bytes is not None:
+            pct = (usage.capacity_bytes / total_bytes) * 100 if total_bytes else 0
+            util_text = f"{pct:5.1f}%"
+            if pct >= 80:
+                util_text = _colorize(util_text, use_color, ANSI_RED)
+            elif pct >= 50:
+                util_text = _colorize(util_text, use_color, ANSI_YELLOW)
+            else:
+                util_text = _colorize(util_text, use_color, ANSI_GREEN)
         else:
-            print("  Local snapshots: unavailable (key missing from diskutil output)")
+            util_text = "—"
 
-        if usage.capacity_bytes is not None:
-            print(f"  Capacity used by volume: {human_size(usage.capacity_bytes)}")
-        if usage.available_bytes is not None:
-            print(f"  Capacity available:     {human_size(usage.available_bytes)}")
-
-        if usage.snapshot_details:
-            now = datetime.now()
-            tm_details = [d for d in usage.snapshot_details if d.kind == "time_machine"]
-            os_update_details = [
-                d for d in usage.snapshot_details if d.kind == "os_update"
-            ]
-            other_details = [d for d in usage.snapshot_details if d.kind == "other"]
-            print("  Snapshot breakdown:")
-
-            def _print_group(label: str, details: List[SnapshotDetail]) -> None:
-                if not details:
-                    return
-                desc = f"    - {label}: {len(details)} snapshot(s)"
-                timestamps = [d.timestamp for d in details if d.timestamp]
-                if timestamps:
-                    oldest = min(timestamps)
-                    newest = max(timestamps)
-                    desc += (
-                        f" (oldest {oldest.strftime('%Y-%m-%d')}, "
-                        f"newest {newest.strftime('%Y-%m-%d')})"
-                    )
-                dataless = sum(1 for d in details if d.dataless)
-                if dataless:
-                    desc += f"; {dataless} dataless"
-                if label == "Time Machine":
-                    stale = sum(
-                        1
-                        for d in details
-                        if d.timestamp
-                        and (now - d.timestamp).total_seconds() > 24 * 3600
-                    )
-                    if stale:
-                        desc += f"; {stale} older than 24h"
-                print(desc)
-
-            _print_group("Time Machine", tm_details)
-            _print_group("macOS update", os_update_details)
-            _print_group("Other", other_details)
-
-            if tm_details:
-                stale_tm = sum(
-                    1
-                    for d in tm_details
-                    if d.timestamp and (now - d.timestamp).total_seconds() > 24 * 3600
+        flags: List[str] = []
+        if usage.is_estimate:
+            flags.append(_colorize("ESTIMATE", use_color, ANSI_YELLOW))
+        if analysis["stale_tm"]:
+            flags.append(
+                _colorize(f"STALE×{analysis['stale_tm']}", use_color, ANSI_RED)
+            )
+        if analysis["dataless_total"]:
+            flags.append(
+                _colorize(
+                    f"DATALESS×{analysis['dataless_total']}", use_color, ANSI_MAGENTA
                 )
-                if stale_tm:
-                    print(
-                        "    Tip: Delete old snapshots with Disk Utility or "
-                        "`tmutil thinlocalsnapshots /System/Volumes/Data`."
-                    )
+            )
+        flag_text = ", ".join(flags) if flags else "—"
 
-        total = usage.total_bytes
-        if total is not None and usage.capacity_bytes is not None:
-            pct = (usage.capacity_bytes / total) * 100 if total else 0
-            print(f"  Utilization:           {pct:5.1f}% of {human_size(total)}")
+        rows.append(
+            (
+                _colorize(usage.volume, use_color, ANSI_BOLD),
+                snapshot_text,
+                used_text,
+                available_text,
+                util_text,
+                flag_text,
+            )
+        )
+
+    if not rows and not errors:
+        print("No volume usage data available.")
+        return
+    if not rows:
+        heading = _colorize("Volumes with errors", use_color, ANSI_BOLD)
+        print(heading)
+        print("-" * len("Volumes with errors"))
+        for usage in errors:
+            vol = _colorize(usage.volume, use_color, ANSI_BOLD)
+            err = _colorize(usage.error or "Unknown error", use_color, ANSI_RED)
+            print(f"- {vol}: {err}")
         print()
+        return
+
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], _visible_len(cell))
+
+    heading = _colorize("Volumes overview", use_color, ANSI_BOLD)
+    print(heading)
+    print("-" * len("Volumes overview"))
+    header_cells = [
+        _colorize(header, use_color, ANSI_BOLD, ANSI_CYAN) if use_color else header
+        for header in headers
+    ]
+    print(_format_row(header_cells, widths))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print(_format_row(row, widths))
+    print()
+
+    summary_parts: List[str] = []
+    if snapshot_bytes_samples:
+        summary_parts.append(
+            f"Snapshot space: {human_size(total_snapshot_bytes)} "
+            f"({snapshot_bytes_samples} volume(s))"
+        )
+    if snapshot_count_samples:
+        summary_parts.append(
+            f"Snapshots: {total_snapshot_count} ({snapshot_count_samples} volume(s))"
+        )
+    if summary_parts:
+        summary_title = _colorize("Totals", use_color, ANSI_BOLD)
+        print(summary_title)
+        print("-" * len("Totals"))
+        print("  " + "; ".join(summary_parts))
+        print()
+
+    if errors:
+        error_heading = _colorize("Volumes with errors", use_color, ANSI_BOLD)
+        print(error_heading)
+        print("-" * len("Volumes with errors"))
+        for usage in errors:
+            vol = _colorize(usage.volume, use_color, ANSI_BOLD)
+            err = _colorize(usage.error or "Unknown error", use_color, ANSI_RED)
+            print(f"- {vol}: {err}")
+        print()
+
+    if per_volume:
+        detail_heading = _colorize("Snapshot details", use_color, ANSI_BOLD)
+        print(detail_heading)
+        print("-" * len("Snapshot details"))
+        for usage, analysis in per_volume:
+            print(_colorize(usage.volume, use_color, ANSI_BOLD))
+            if not analysis["has_details"]:
+                print("  Snapshot detail data not available from this host.")
+                print()
+                continue
+            print("  Snapshot breakdown:")
+            groups = analysis["groups"]
+            for label in ("Time Machine", "macOS update", "Other"):
+                group_info = groups[label]
+                count = group_info["count"]
+                if not count:
+                    continue
+                desc = f"    - {label}: {count} snapshot(s)"
+                oldest = group_info["oldest"]
+                newest = group_info["newest"]
+                if oldest and newest:
+                    if oldest == newest:
+                        desc += f" ({oldest.strftime('%Y-%m-%d')})"
+                    else:
+                        desc += (
+                            f" ({oldest.strftime('%Y-%m-%d')} to "
+                            f"{newest.strftime('%Y-%m-%d')})"
+                        )
+                if group_info["dataless"]:
+                    desc += f"; {group_info['dataless']} dataless"
+                print(desc)
+            stale_tm = analysis["stale_tm"]
+            if stale_tm:
+                warn_line = (
+                    f"    ! {stale_tm} Time Machine snapshot(s) older than 24h"
+                )
+                print(_colorize(warn_line, use_color, ANSI_YELLOW))
+                print(
+                    "      Tip: Delete old snapshots with Disk Utility or "
+                    "`tmutil thinlocalsnapshots /System/Volumes/Data`."
+                )
+            print()
 
 
 def main() -> None:
@@ -720,6 +892,11 @@ def main() -> None:
         "--debug",
         action="store_true",
         help="Enable debug logging to stderr for troubleshooting",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI color output in the text UI",
     )
     args = parser.parse_args()
 
@@ -760,7 +937,9 @@ def main() -> None:
         sys.stdout.write("\n")
         return
 
-    print_table(usages)
+    color_enabled = _supports_color(disable=args.no_color)
+
+    print_table(usages, use_color=color_enabled)
     print(
         "Note: This utility reads from `diskutil apfs listVolumeUsage -plist` and "
         "falls back to `apfs list`/`apfs listSnapshots` when needed."

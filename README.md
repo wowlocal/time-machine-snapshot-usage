@@ -13,6 +13,7 @@ Options:
 - `-v /path` / `--volume /path` to inspect a specific APFS volume (repeatable).
 - `--json` for machine-readable output.
 - `--debug` to print verbose logging to stderr (useful for troubleshooting).
+- `--no-color` to disable ANSI colors in the text UI (handy when piping output).
 
 By default it checks `/` and `/System/Volumes/Data` if they exist.
 
@@ -45,11 +46,24 @@ with APFS.
 
 ```
 $ python3 tm_snapshot_usage.py
-Volume: /
-  Local snapshots: 2.3 GB (3 snapshot(s))
-  Capacity used by volume: 25.6 GB
-  Capacity available:     114.4 GB
-  Utilization:             18.3% of 140.0 GB
+Volumes overview
+----------------
+Volume                 Local snapshots      Capacity used  Available     Utilization  Flags
+------------------------------------------------------------------------------------------
+/                      2.3 GiB (3)          25.6 GiB       114.4 GiB     18.3%        —
+/System/Volumes/Data   1.1 GiB (2)          128.8 GiB      81.2 GiB      61.3%        STALE×1
+
+Totals
+------
+  Snapshot space: 3.4 GiB (2 volume(s)); Snapshots: 5 (2 volume(s))
+
+Snapshot details
+----------------
+/
+  Snapshot breakdown:
+    - Time Machine: 3 snapshot(s) (2025-11-22 to 2025-11-23)
+    ! 1 Time Machine snapshot(s) older than 24h
+      Tip: Delete old snapshots with Disk Utility or `tmutil thinlocalsnapshots /System/Volumes/Data`.
 
 Note: This utility reads from `diskutil apfs listVolumeUsage -plist`.
 If output is empty or missing, try running with sudo on a real macOS host.
