@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Dict, Iterable, List, Optional, Tuple
 import plistlib
 
@@ -26,6 +27,17 @@ import plistlib
 DEFAULT_VOLUMES = ["/", "/System/Volumes/Data"]
 logger = logging.getLogger("tm_snapshot_usage")
 MIN_VALID_SNAPSHOT_BYTES = 4096  # Ignore unrealistically tiny parsed sizes.
+SNAPSHOT_TM_PREFIX = "com.apple.TimeMachine."
+SNAPSHOT_OS_UPDATE_PREFIX = "com.apple.os.update"
+TM_TIMESTAMP_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})-(\d{6})")
+
+
+@dataclass
+class SnapshotDetail:
+    name: str
+    kind: str  # "time_machine", "os_update", "other"
+    timestamp: Optional[datetime]
+    dataless: bool = False
 
 
 @dataclass
@@ -37,6 +49,7 @@ class SnapshotUsage:
     available_bytes: Optional[int]
     error: Optional[str] = None
     is_estimate: bool = False  # True if snapshot_bytes is estimated, not exact
+    snapshot_details: List[SnapshotDetail] | None = None
 
     @property
     def total_bytes(self) -> Optional[int]:
@@ -251,14 +264,13 @@ def read_with_list_snapshots_text(volume: str) -> str:
     return raw.decode("utf-8", "replace")
 
 
-def read_with_tmutil(volume: str) -> Tuple[Optional[int], Optional[int]]:
+def read_with_tmutil(volume: str) -> Tuple[Optional[int], Optional[int], List[SnapshotDetail]]:
     """
     Use tmutil to get Time Machine snapshot information and sizes.
-    Returns (total_bytes, snapshot_count).
+    Returns (total_bytes, snapshot_count, details).
     """
     logger.debug("Attempting to read snapshot info via tmutil for %s", volume)
 
-    # List local snapshots for the volume
     try:
         logger.debug("Running command: tmutil listlocalsnapshots %s", volume)
         result = subprocess.run(
@@ -267,69 +279,63 @@ def read_with_tmutil(volume: str) -> Tuple[Optional[int], Optional[int]]:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        output = result.stdout.decode("utf-8", "replace")
-        logger.debug("tmutil listlocalsnapshots output: %s", output)
-
-        # Parse snapshot names (strip annotations like "(dataless)")
-        snapshots = []
-        for line in output.splitlines():
-            line = line.strip()
-            if line.startswith("com.apple.TimeMachine."):
-                # Remove annotations like "(dataless)"
-                snapshot_name = line.split()[0] if ' ' in line else line
-                snapshots.append(snapshot_name)
-
-        if not snapshots:
-            logger.debug("No Time Machine snapshots found via tmutil")
-            return None, 0
-
-        logger.debug("Found %d Time Machine snapshots", len(snapshots))
-
-        # Try to get size information using tmutil calculatedrift
-        total_size = 0
-        sizes_found = 0
-
-        for snapshot in snapshots:
-            try:
-                logger.debug("Running command: tmutil calculatedrift %s", snapshot)
-                drift_result = subprocess.run(
-                    ["tmutil", "calculatedrift", snapshot],
-                    check=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=30,  # calculatedrift can be slow
-                )
-                drift_output = drift_result.stdout.decode("utf-8", "replace")
-                logger.debug("tmutil calculatedrift output (first 200 chars): %s", drift_output[:200])
-
-                # Parse the drift output for size information
-                # Format can be: "Added: X bytes" or similar
-                for line in drift_output.splitlines():
-                    # Look for lines with byte counts
-                    if "bytes" in line.lower():
-                        m = re.search(r"(\d+(?:,\d+)*)\s*bytes", line, re.IGNORECASE)
-                        if m:
-                            byte_str = m.group(1).replace(",", "")
-                            bytes_val = int(byte_str)
-                            if bytes_val >= MIN_VALID_SNAPSHOT_BYTES:
-                                total_size += bytes_val
-                                sizes_found += 1
-                                logger.debug("Found size: %d bytes for snapshot %s", bytes_val, snapshot)
-                                break
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-                logger.debug("Failed to get drift for %s: %s", snapshot, e)
-                continue
-
-        if sizes_found > 0:
-            logger.debug("Total size from tmutil: %d bytes from %d snapshots", total_size, sizes_found)
-            return total_size, len(snapshots)
-        else:
-            logger.debug("No size information available from tmutil calculatedrift")
-            return None, len(snapshots)
-
     except subprocess.CalledProcessError as exc:
         logger.debug("tmutil listlocalsnapshots failed: %s", exc)
-        return None, None
+        return None, None, []
+
+    output = result.stdout.decode("utf-8", "replace")
+    logger.debug("tmutil listlocalsnapshots output: %s", output)
+
+    details = _parse_tmutil_snapshot_output(output)
+    if not details:
+        logger.debug("No snapshots found via tmutil for %s", volume)
+        return None, 0, []
+
+    logger.debug("Found %d snapshot(s) via tmutil", len(details))
+
+    total_size = 0
+    sizes_found = 0
+    for detail in details:
+        try:
+            logger.debug("Running command: tmutil calculatedrift %s", detail.name)
+            drift_result = subprocess.run(
+                ["tmutil", "calculatedrift", detail.name],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            drift_output = drift_result.stdout.decode("utf-8", "replace")
+            logger.debug(
+                "tmutil calculatedrift output (first 200 chars): %s",
+                drift_output[:200],
+            )
+            for line in drift_output.splitlines():
+                if "bytes" not in line.lower():
+                    continue
+                m = re.search(r"(\d+(?:,\d+)*)\s*bytes", line, re.IGNORECASE)
+                if not m:
+                    continue
+                bytes_val = int(m.group(1).replace(",", ""))
+                if bytes_val >= MIN_VALID_SNAPSHOT_BYTES:
+                    total_size += bytes_val
+                    sizes_found += 1
+                    logger.debug(
+                        "Found size: %d bytes for snapshot %s", bytes_val, detail.name
+                    )
+                    break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            logger.debug("Failed to get drift for %s: %s", detail.name, e)
+            continue
+
+    if sizes_found == 0:
+        logger.debug("No size information available from tmutil calculatedrift")
+        return None, len(details), details
+
+    logger.debug(
+        "Total size from tmutil: %d bytes from %d snapshots", total_size, sizes_found
+    )
+    return total_size, len(details), details
 
 
 def _parse_size_value(value) -> Optional[int]:
@@ -429,9 +435,61 @@ def sum_snapshots_from_text(text: str) -> Tuple[Optional[int], Optional[int]]:
     return total_bytes, final_count
 
 
+def _classify_snapshot_name(name: str) -> str:
+    if name.startswith(SNAPSHOT_TM_PREFIX):
+        return "time_machine"
+    if name.startswith(SNAPSHOT_OS_UPDATE_PREFIX):
+        return "os_update"
+    return "other"
+
+
+def _parse_tm_snapshot_timestamp(name: str) -> Optional[datetime]:
+    match = TM_TIMESTAMP_RE.search(name)
+    if not match:
+        return None
+    try:
+        year, month, day, hhmmss = match.groups()
+        hour = int(hhmmss[:2])
+        minute = int(hhmmss[2:4])
+        second = int(hhmmss[4:6])
+        return datetime(
+            year=int(year),
+            month=int(month),
+            day=int(day),
+            hour=hour,
+            minute=minute,
+            second=second,
+        )
+    except ValueError:
+        return None
+
+
+def _parse_tmutil_snapshot_output(output: str) -> List[SnapshotDetail]:
+    details: List[SnapshotDetail] = []
+    if not output:
+        return details
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("Snapshots for"):
+            continue
+        if not line.startswith("com.apple."):
+            continue
+        dataless = "(dataless)" in line
+        name = line.split()[0]
+        detail = SnapshotDetail(
+            name=name,
+            kind=_classify_snapshot_name(name),
+            timestamp=_parse_tm_snapshot_timestamp(name),
+            dataless=dataless,
+        )
+        details.append(detail)
+    return details
+
+
 def read_volume_usage(volume: str) -> SnapshotUsage:
     usage = None
     usage_errors: List[str] = []
+    snapshot_details: List[SnapshotDetail] = []
 
     # Prefer listVolumeUsage; fall back to list; if both fail, try snapshots-only.
     for reader in (
@@ -520,13 +578,15 @@ def read_volume_usage(volume: str) -> SnapshotUsage:
             snapshot_errors.append(str(exc))
 
     # If we still don't have snapshot info, try tmutil (Time Machine utility)
-    if snapshot_bytes is None or snapshot_count is None:
+    if snapshot_bytes is None or snapshot_count is None or not snapshot_details:
         try:
-            snap_bytes, snap_count = read_with_tmutil(volume)
+            snap_bytes, snap_count, details = read_with_tmutil(volume)
             if snapshot_bytes is None and snap_bytes is not None:
                 snapshot_bytes = snap_bytes
             if snapshot_count is None and snap_count is not None:
                 snapshot_count = snap_count
+            if not snapshot_details and details:
+                snapshot_details = details
         except Exception as exc:  # noqa: BLE001
             snapshot_errors.append(str(exc))
 
@@ -540,6 +600,7 @@ def read_volume_usage(volume: str) -> SnapshotUsage:
         if (snapshot_errors or usage_errors) and snapshot_bytes is None and snapshot_count is None
         else None,
         is_estimate=is_estimate,
+        snapshot_details=snapshot_details or None,
     )
 
 
@@ -578,6 +639,57 @@ def print_table(usages: Iterable[SnapshotUsage]) -> None:
             print(f"  Capacity used by volume: {human_size(usage.capacity_bytes)}")
         if usage.available_bytes is not None:
             print(f"  Capacity available:     {human_size(usage.available_bytes)}")
+
+        if usage.snapshot_details:
+            now = datetime.now()
+            tm_details = [d for d in usage.snapshot_details if d.kind == "time_machine"]
+            os_update_details = [
+                d for d in usage.snapshot_details if d.kind == "os_update"
+            ]
+            other_details = [d for d in usage.snapshot_details if d.kind == "other"]
+            print("  Snapshot breakdown:")
+
+            def _print_group(label: str, details: List[SnapshotDetail]) -> None:
+                if not details:
+                    return
+                desc = f"    - {label}: {len(details)} snapshot(s)"
+                timestamps = [d.timestamp for d in details if d.timestamp]
+                if timestamps:
+                    oldest = min(timestamps)
+                    newest = max(timestamps)
+                    desc += (
+                        f" (oldest {oldest.strftime('%Y-%m-%d')}, "
+                        f"newest {newest.strftime('%Y-%m-%d')})"
+                    )
+                dataless = sum(1 for d in details if d.dataless)
+                if dataless:
+                    desc += f"; {dataless} dataless"
+                if label == "Time Machine":
+                    stale = sum(
+                        1
+                        for d in details
+                        if d.timestamp
+                        and (now - d.timestamp).total_seconds() > 24 * 3600
+                    )
+                    if stale:
+                        desc += f"; {stale} older than 24h"
+                print(desc)
+
+            _print_group("Time Machine", tm_details)
+            _print_group("macOS update", os_update_details)
+            _print_group("Other", other_details)
+
+            if tm_details:
+                stale_tm = sum(
+                    1
+                    for d in tm_details
+                    if d.timestamp and (now - d.timestamp).total_seconds() > 24 * 3600
+                )
+                if stale_tm:
+                    print(
+                        "    Tip: Delete old snapshots with Disk Utility or "
+                        "`tmutil thinlocalsnapshots /System/Volumes/Data`."
+                    )
 
         total = usage.total_bytes
         if total is not None and usage.capacity_bytes is not None:
@@ -629,6 +741,18 @@ def main() -> None:
                 "available_bytes": u.available_bytes,
                 "error": u.error,
                 "is_estimate": u.is_estimate,
+                "snapshot_details": [
+                    {
+                        "name": detail.name,
+                        "kind": detail.kind,
+                        "timestamp": detail.timestamp.isoformat()
+                        if detail.timestamp
+                        else None,
+                        "dataless": detail.dataless,
+                    }
+                    for detail in (u.snapshot_details or [])
+                ]
+                or None,
             }
             for u in usages
         ]

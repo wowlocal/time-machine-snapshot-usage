@@ -24,7 +24,16 @@ your macOS build lacks the `listVolumeUsage` verb, it falls back to parsing
 `diskutil apfs list -plist` and, if needed, `diskutil apfs listSnapshots -plist`
 to sum snapshot sizes. On some macOS releases `listSnapshots` does not report
 sizes; in that case the tool will show a snapshot count and mark the size as
-unavailable. It also tries to pick the right system/data volume even when mount
+unavailable. When that happens the script now approximates the “System Data”
+contribution using container-level space accounting and labels the result as an
+estimate. It also breaks down snapshots by type (Time Machine vs. macOS update),
+highlights those older than 24 hours (which should normally have been thinned
+already), and surfaces whether they are “dataless”. This mirrors the
+recommendations in *Why did that macOS upgrade take so much space?* so that you
+can quickly see whether lingering snapshots are to blame before hunting down
+other large files with tools like DaisyDisk.
+
+The utility still tries to pick the right system/data volume even when mount
 points are missing from the plist. Run with `sudo` if `diskutil` refuses to
 provide usage data.
 
