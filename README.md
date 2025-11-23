@@ -42,6 +42,25 @@ If you still see errors, ensure the DiskManagement framework is available (a
 common issue in restricted shells/containers). The command must run on macOS
 with APFS.
 
+### Ghostty extras
+
+When the tool is launched inside [Ghostty](https://ghostty.org/) (detected via
+`TERM=xterm-ghostty`, `TERM_PROGRAM=Ghostty`, or the `GHOSTTY_*` environment
+variables), the text UI takes advantage of its VT features:
+
+- Announces the working directory via `OSC 7` so tab proxies and quick-terminal
+  jump targets stay accurate.
+- Updates the window/tab title with the total snapshot size using `OSC 2`.
+- Turns recipe tips (Disk Utility, `tmutil`) into clickable hyperlinks through
+  `OSC 8`.
+- Shows a native Ghostty progress bar via the ConEmu-compatible `OSC 9;4`
+  sequence while volumes are being scanned.
+- Rings a `BEL` alert when stale Time Machine snapshots are detected so the
+  Ghostty tab badge/notification draws attention.
+
+All sequences follow the [control sequence reference](https://ghostty.org/docs/vt/reference)
+and fall back silently in other terminals.
+
 ### Example
 
 ```

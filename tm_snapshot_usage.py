@@ -15,13 +15,15 @@ import argparse
 import json
 import logging
 import os
+import plistlib
 import re
+import socket
 import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, Iterable, List, Optional, Tuple
-import plistlib
+from urllib.parse import quote
 
 
 DEFAULT_VOLUMES = ["/", "/System/Volumes/Data"]
@@ -30,6 +32,8 @@ MIN_VALID_SNAPSHOT_BYTES = 4096  # Ignore unrealistically tiny parsed sizes.
 SNAPSHOT_TM_PREFIX = "com.apple.TimeMachine."
 SNAPSHOT_OS_UPDATE_PREFIX = "com.apple.os.update"
 TM_TIMESTAMP_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})-(\d{6})")
+DISK_UTILITY_DOC_URL = "https://support.apple.com/guide/disk-utility/welcome/mac"
+TMUTIL_DOC_URL = "https://ss64.com/osx/tmutil.html"
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 ANSI_RESET = "\033[0m"
 ANSI_BOLD = "\033[1m"
@@ -65,6 +69,105 @@ class SnapshotUsage:
         if self.capacity_bytes is not None and self.available_bytes is not None:
             return self.capacity_bytes + self.available_bytes
         return None
+
+
+class TerminalUX:
+    """
+    Tiny helper that emits Ghostty-friendly control sequences when available.
+    Falls back silently when stdout is not a TTY or when we cannot detect Ghostty.
+    """
+
+    ST = "\033\\"
+    BEL = "\a"
+
+    def __init__(self, disable_sequences: bool = False) -> None:
+        self.term = os.environ.get("TERM", "")
+        self.term_program = os.environ.get("TERM_PROGRAM", "")
+        self.resources_dir = os.environ.get("GHOSTTY_RESOURCES_DIR")
+        self.tmux = os.environ.get("TMUX")
+        self.stdout = getattr(sys, "stdout", None)
+        stdout_is_tty = bool(self.stdout and self.stdout.isatty())
+        self.enabled = stdout_is_tty and not disable_sequences
+        self.is_ghostty = (
+            self.term == "xterm-ghostty"
+            or (self.term_program or "").lower() == "ghostty"
+            or bool(self.resources_dir)
+        )
+        self._ghostty_sequences_enabled = self.enabled and self.is_ghostty
+
+    def _wrap_for_tmux(self, seq: str) -> str:
+        if not self.tmux:
+            return seq
+        return f"\033Ptmux;{seq}\033\\"
+
+    def osc(self, payload: str) -> str:
+        if not self._ghostty_sequences_enabled:
+            return ""
+        seq = f"\033]{payload}{self.ST}"
+        return self._wrap_for_tmux(seq)
+
+    def emit(self, data: str) -> None:
+        if not data or not self._ghostty_sequences_enabled:
+            return
+        assert self.stdout is not None
+        self.stdout.write(data)
+        self.stdout.flush()
+
+    def set_window_title(self, title: str) -> None:
+        if not title:
+            return
+        self.emit(self.osc(f"2;{title}"))
+
+    def announce_working_directory(self, path: Optional[str] = None) -> None:
+        if not self.is_ghostty:
+            return
+        cwd = path or os.getcwd()
+        hostname = socket.gethostname()
+        encoded = quote(cwd, safe="/")
+        self.emit(self.osc(f"7;file://{hostname}{encoded}"))
+
+    def hyperlink(self, url: str, label: str) -> str:
+        if not self._ghostty_sequences_enabled or not url:
+            return label
+        start = self.osc(f"8;;{url}")
+        end = self.osc("8;;")
+        if not start or not end:
+            return label
+        return f"{start}{label}{end}"
+
+    def ring_bell(self) -> None:
+        if not self._ghostty_sequences_enabled:
+            return
+        self.emit(self._wrap_for_tmux(self.BEL))
+
+    def update_progress(
+        self,
+        completed: int,
+        total: int,
+        state: str = "normal",
+    ) -> None:
+        """
+        Emit ConEmu/Ghostty OSC 9;4 progress sequences.
+        state: normal|error|indeterminate|paused
+        """
+        if not self._ghostty_sequences_enabled or total <= 0:
+            return
+        fraction = max(0.0, min(1.0, completed / float(total)))
+        percent = int(round(fraction * 100))
+        state_map = {
+            "normal": "1",
+            "error": "2",
+            "indeterminate": "3",
+            "paused": "4",
+        }
+        state_code = state_map.get(state, "1")
+        payload = f"9;4;{state_code};{percent}"
+        self.emit(self.osc(payload))
+
+    def clear_progress(self) -> None:
+        if not self._ghostty_sequences_enabled:
+            return
+        self.emit(self.osc("9;4;0"))
 
 
 def _supports_color(disable: bool = False) -> bool:
@@ -681,7 +784,11 @@ def resolve_volumes(requested: Optional[Iterable[str]]) -> Iterable[str]:
     return [v for v in DEFAULT_VOLUMES if os.path.exists(v)]
 
 
-def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> None:
+def print_table(
+    usages: Iterable[SnapshotUsage],
+    use_color: bool = False,
+    terminal_caps: Optional[TerminalUX] = None,
+) -> dict[str, Optional[int]]:
     headers = [
         "Volume",
         "Local snapshots",
@@ -697,6 +804,7 @@ def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> Non
     snapshot_bytes_samples = 0
     total_snapshot_count = 0
     snapshot_count_samples = 0
+    stale_total = 0
 
     for usage in usages:
         if usage.error and usage.snapshot_bytes is None and usage.snapshot_count is None:
@@ -705,6 +813,7 @@ def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> Non
 
         analysis = _analyze_snapshot_details(usage.snapshot_details)
         per_volume.append((usage, analysis))
+        stale_total += int(analysis["stale_tm"])
 
         snapshot_text = "Unavailable"
         if usage.snapshot_bytes is not None:
@@ -769,7 +878,11 @@ def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> Non
 
     if not rows and not errors:
         print("No volume usage data available.")
-        return
+        return {
+            "total_snapshot_bytes": None,
+            "total_snapshot_count": None,
+            "stale_snapshots": 0,
+        }
     if not rows:
         heading = _colorize("Volumes with errors", use_color, ANSI_BOLD)
         print(heading)
@@ -779,7 +892,11 @@ def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> Non
             err = _colorize(usage.error or "Unknown error", use_color, ANSI_RED)
             print(f"- {vol}: {err}")
         print()
-        return
+        return {
+            "total_snapshot_bytes": None,
+            "total_snapshot_count": None,
+            "stale_snapshots": 0,
+        }
 
     widths = [len(h) for h in headers]
     for row in rows:
@@ -863,11 +980,24 @@ def print_table(usages: Iterable[SnapshotUsage], use_color: bool = False) -> Non
                     f"    ! {stale_tm} Time Machine snapshot(s) older than 24h"
                 )
                 print(_colorize(warn_line, use_color, ANSI_YELLOW))
+                disk_utility_label = "Disk Utility"
+                tmutil_label = "`tmutil thinlocalsnapshots /System/Volumes/Data`"
+                if terminal_caps:
+                    disk_utility_label = terminal_caps.hyperlink(
+                        DISK_UTILITY_DOC_URL, disk_utility_label
+                    )
+                    tmutil_label = terminal_caps.hyperlink(TMUTIL_DOC_URL, tmutil_label)
                 print(
-                    "      Tip: Delete old snapshots with Disk Utility or "
-                    "`tmutil thinlocalsnapshots /System/Volumes/Data`."
+                    f"      Tip: Delete old snapshots with {disk_utility_label} or "
+                    f"{tmutil_label}."
                 )
             print()
+
+    return {
+        "total_snapshot_bytes": total_snapshot_bytes if snapshot_bytes_samples else None,
+        "total_snapshot_count": total_snapshot_count if snapshot_count_samples else None,
+        "stale_snapshots": stale_total,
+    }
 
 
 def main() -> None:
@@ -905,8 +1035,18 @@ def main() -> None:
         format="%(levelname)s %(message)s",
     )
 
-    volumes = resolve_volumes(args.volume)
-    usages = [read_volume_usage(v) for v in volumes]
+    caps = TerminalUX(disable_sequences=args.json)
+    volumes = list(resolve_volumes(args.volume))
+    usages: List[SnapshotUsage] = []
+    total_volumes = len(volumes)
+    try:
+        if total_volumes:
+            caps.update_progress(0, total_volumes, state="indeterminate")
+        for idx, volume in enumerate(volumes, start=1):
+            usages.append(read_volume_usage(volume))
+            caps.update_progress(idx, total_volumes)
+    finally:
+        caps.clear_progress()
 
     if args.json:
         serializable = [
@@ -937,9 +1077,20 @@ def main() -> None:
         sys.stdout.write("\n")
         return
 
+    caps.announce_working_directory()
     color_enabled = _supports_color(disable=args.no_color)
 
-    print_table(usages, use_color=color_enabled)
+    summary = print_table(usages, use_color=color_enabled, terminal_caps=caps)
+    total_bytes = summary.get("total_snapshot_bytes")
+    stale_snapshots = summary.get("stale_snapshots") or 0
+    title_parts = ["tm_snapshot_usage"]
+    if total_bytes is not None:
+        title_parts.append(human_size(total_bytes))
+    if stale_snapshots:
+        title_parts.append(f"{stale_snapshots} stale")
+        caps.ring_bell()
+    caps.set_window_title(" – ".join(title_parts))
+
     print(
         "Note: This utility reads from `diskutil apfs listVolumeUsage -plist` and "
         "falls back to `apfs list`/`apfs listSnapshots` when needed."
